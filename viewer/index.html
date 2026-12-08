@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>amem memory</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo" aria-hidden="true">◉</span> amem</div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="timeline" aria-selected="true">Timeline</button>
+      <button role="tab" data-tab="sessions" aria-selected="false">Sessions</button>
+      <button role="tab" data-tab="work" aria-selected="false">Work</button>
+    </nav>
+    <div class="live" id="live" title="Updates every few seconds"><span class="dot"></span><span id="live-text">Live</span></div>
+  </header>
+
+  <main>
+    <section class="health" id="health" aria-live="polite"></section>
+
+    <section id="tab-timeline" class="tab-panel">
+      <h1>Memory timeline</h1>
+      <form class="filters" id="filters" autocomplete="off">
+        <label class="search"><span class="sr">Search memory</span>
+          <input type="search" id="f-q" placeholder="Search memory" maxlength="200">
+        </label>
+        <label><span class="sr">Project</span><select id="f-project"><option value="">All projects</option></select></label>
+        <label><span class="sr">Type</span><select id="f-type">
+          <option value="">All types</option>
+          <option value="summary">Request summaries</option>
+          <option value="prompt">Prompts</option>
+        </select></label>
+        <label class="date">From <input type="date" id="f-from"></label>
+        <label class="date">To <input type="date" id="f-to"></label>
+        <button type="button" id="f-clear" class="ghost">Clear</button>
+      </form>
+      <div id="new-banner" class="new-banner" hidden></div>
+      <div id="feed" class="feed"></div>
+      <div id="feed-end" class="feed-end"></div>
+    </section>
+
+    <section id="tab-sessions" class="tab-panel" hidden>
+      <h1>Sessions</h1>
+      <p class="muted">Claude Code sessions amem has captured, most recently active first. Live = active in the last hour and not ended.</p>
+      <div id="sessions" class="cards"></div>
+    </section>
+
+    <section id="tab-work" class="tab-panel" hidden>
+      <h1>Work state</h1>
+      <label class="toggle"><input type="checkbox" id="w-closed"> Show closed lists and items</label>
+      <div id="work" class="cards"></div>
+    </section>
+  </main>
+</body>
+</html>

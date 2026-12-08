@@ -1,0 +1,17 @@
+{
+  "name": "amem",
+  "version": "0.1.0",
+  "description": "Persistent long-term memory for Claude Code sessions and agents",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "amem": "bin/amem"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p ."
+  }
+}

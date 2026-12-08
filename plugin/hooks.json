@@ -1,0 +1,14 @@
+{
+  "description": "amem capture hooks. Not installed yet: Phase 3 registers these after the side-by-side run.",
+  "hooks": {
+    "SessionStart": [{ "matcher": "startup|resume|clear|compact", "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook SessionStart", "timeout": 10 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook UserPromptSubmit", "timeout": 10 }] }],
+    "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook PostToolUse", "timeout": 10 }] }],
+    "PostToolUseFailure": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook PostToolUseFailure", "timeout": 10 }] }],
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook SubagentStart", "timeout": 10 }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook SubagentStop", "timeout": 10 }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook PreCompact", "timeout": 10 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook Stop", "timeout": 10 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "\"$HOME/Code/amem/bin/amem\" hook SessionEnd", "timeout": 10 }] }]
+  }
+}
