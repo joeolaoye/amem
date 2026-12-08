@@ -88,3 +88,7 @@ strict Content-Security-Policy, and renders stored text with `textContent` only.
 npm test                 # node:test, no install needed
 npm run typecheck        # needs tsc and @types/node available
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
