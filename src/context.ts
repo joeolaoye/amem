@@ -1,5 +1,6 @@
 import type { Db } from './db.ts';
 import { getMeta } from './db.ts';
+import { briefHealth, currentBrief, hasBriefContent, renderBrief, type BriefRow } from './brief.ts';
 import { isOpenItem, openLists, type Fields } from './workstate.ts';
 
 export type ContextOptions = {
@@ -38,13 +39,19 @@ export function buildContext(db: Db, opts: ContextOptions): string {
   const health = healthLine(db, now);
   if (health) sections.push(health);
 
+  // With a brief, a session reads one compressed page about the project and then only the records
+  // written since; without one it falls back to the recent timeline.
+  const brief = currentBrief(db, opts.project);
+  const hasBrief = !!brief && hasBriefContent(brief.brief);
+
   const live = liveSessions(db, opts.project, opts.sessionId, now, opts.liveWindowMs ?? 60 * 60_000);
   if (live) sections.push(live);
 
   const work = openWork(db, opts.project);
   if (work) sections.push(work);
 
-  sections.push(timeline(db, opts.project, opts.maxObservations ?? 40, opts.maxSummaries ?? 10, tz));
+  if (hasBrief) sections.push(briefSection(brief!, now, tz));
+  sections.push(timeline(db, opts.project, opts.maxObservations ?? 40, opts.maxSummaries ?? 10, tz, hasBrief ? brief : null));
   sections.push(
     'Legend: S=request summary ●bugfix ◆feature ↻refactor ✓change ○discovery ⚖decision ⚠security_alert ⚷security_note',
   );
@@ -57,7 +64,7 @@ function fit(sections: string[], maxChars: number): string {
   let text = sections.join('\n\n');
   if (text.length <= maxChars) return text;
   const lines = text.split('\n');
-  const start = lines.findIndex((l) => l.startsWith('## Recent timeline'));
+  const start = lines.findIndex((l) => l.startsWith('## Recent timeline') || l.startsWith('## Since the brief'));
   while (text.length > maxChars && start >= 0 && lines.length > start + 2) {
     lines.splice(start + 1, 1);
     text = lines.join('\n');
@@ -98,7 +105,15 @@ function healthLine(db: Db, now: number): string | null {
   }
   const err = getMeta<{ message: string; at: number }>(db, 'last_hook_error');
   if (err && now - err.at < 24 * 3600_000) parts.push(`Last capture error ${ago(now - err.at)}: ${err.message}`);
+  // The briefs stop updating on a failure; memory is not lost (new records are still listed), so this stays short.
+  const briefBad = briefHealth(db);
+  if (briefBad.failing) parts.push(`Project briefs not updating (last attempt ${ago(now - briefBad.error!.at)})`);
   return parts.length ? `Health: ${parts.join(' ')}` : null;
+}
+
+function briefSection(row: BriefRow, now: number, tz: string | undefined): string {
+  const since = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: tz }).format(row.since_epoch);
+  return [`## Project brief (memory since ${since}, compressed ${ago(now - row.created_at_epoch)})`, renderBrief(row.brief)].join('\n');
 }
 
 function liveSessions(db: Db, project: string, self: string | undefined, now: number, windowMs: number): string | null {
@@ -151,19 +166,27 @@ function describe(fields: Fields, skip: string[]): string {
     .join('; ');
 }
 
-function timeline(db: Db, project: string, maxObs: number, maxSum: number, tz?: string): string {
+// With a brief, only the records it does not cover yet are listed; otherwise the most recent ones.
+function timeline(db: Db, project: string, maxObs: number, maxSum: number, tz: string | undefined, brief: BriefRow | null): string {
+  const obsArgs: (string | number)[] = [project];
+  const sumArgs: (string | number)[] = [project];
+  const after = brief ? ' AND id > ?' : '';
+  if (brief) {
+    obsArgs.push(brief.through_obs_id);
+    sumArgs.push(brief.through_sum_id);
+  }
   const obs = db
     .prepare(
       `SELECT id, created_at_epoch AS at, type, title FROM observations
-       WHERE project = ? AND type NOT IN ('skip', 'skip_summary') ORDER BY created_at_epoch DESC LIMIT ?`,
+       WHERE project = ? AND type NOT IN ('skip', 'skip_summary')${after} ORDER BY created_at_epoch DESC LIMIT ?`,
     )
-    .all(project, maxObs) as { id: number; at: number; type: string; title: string | null }[];
+    .all(...obsArgs, maxObs) as { id: number; at: number; type: string; title: string | null }[];
   const sums = db
     .prepare(
       `SELECT id, created_at_epoch AS at, request FROM summaries
-       WHERE project = ? AND request IS NOT NULL ORDER BY created_at_epoch DESC LIMIT ?`,
+       WHERE project = ? AND request IS NOT NULL${after} ORDER BY created_at_epoch DESC LIMIT ?`,
     )
-    .all(project, maxSum) as { id: number; at: number; request: string }[];
+    .all(...sumArgs, maxSum) as { id: number; at: number; request: string }[];
 
   const rows: TimelineRow[] = [
     ...obs
@@ -172,11 +195,17 @@ function timeline(db: Db, project: string, maxObs: number, maxSum: number, tz?: 
     ...sums.map((s) => ({ kind: 'sum' as const, id: s.id, at: s.at, type: 'summary', title: s.request })),
   ].sort((a, b) => a.at - b.at || a.id - b.id);
 
-  if (rows.length === 0) return '## Recent timeline\n(no memory recorded for this project yet)';
+  if (rows.length === 0) {
+    return brief ? '## Since the brief\n(nothing has been recorded since the brief was last compressed)' : '## Recent timeline\n(no memory recorded for this project yet)';
+  }
 
   const dayFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: tz });
   const timeFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone: tz });
-  const out = ['## Recent timeline (oldest first; fetch details with get_observations([ids]))'];
+  const out = [
+    brief
+      ? '## Since the brief (oldest first; too new to be in the brief. Fetch details with get_observations([ids]))'
+      : '## Recent timeline (oldest first; fetch details with get_observations([ids]))',
+  ];
   let day = '';
   for (const r of rows) {
     const d = dayFmt.format(r.at);

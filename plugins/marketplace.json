@@ -1,0 +1,13 @@
+{
+  "name": "dev-amem-local",
+  "plugins": [
+    {
+      "name": "amem",
+      "source": "./amem",
+      "version": "0.2.0",
+      "description": "Persistent project memory for ZCode: captures each turn, compresses every session of a project into one brief, and serves it back at session start, over MCP, and in a local viewer.",
+      "displayName": "amem",
+      "category": "developer-tools"
+    }
+  ]
+}

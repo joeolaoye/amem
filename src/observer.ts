@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { amemHome } from './db.ts';
 
 export type ObserverRequest = { system: string; prompt: string; schema: object };
@@ -17,10 +17,21 @@ export class ObserverError extends Error {
 
 export const DEFAULT_MODEL = 'claude-haiku-5-5';
 
+// A model name reaches the CLI as an argument, so anything that could be read as a flag is refused.
+// The CLI is spawned without a shell, so this guards against option injection only.
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$/;
+
+function modelName(value: string): string {
+  if (!MODEL_NAME.test(value)) throw new ObserverError('failed', `not a model name: ${value.slice(0, 60)}`);
+  return value;
+}
+
+// Only an absolute path to an existing file is accepted from the environment; anything else falls
+// back to the usual locations and finally to the bare command name (resolved by PATH at spawn).
 function findClaude(): string {
   const candidates = [process.env.AMEM_CLAUDE, join(homedir(), '.local', 'bin', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'];
-  for (const c of candidates) if (c && existsSync(c)) return c;
-  return 'claude'; // fall back to PATH; spawn reports ENOENT clearly if it is missing
+  for (const c of candidates) if (c && isAbsolute(c) && existsSync(c)) return c;
+  return 'claude'; // spawn reports ENOENT clearly if it is missing
 }
 
 // Runs the model through the Claude Code CLI, which refreshes its own claude.ai login.
@@ -28,7 +39,7 @@ function findClaude(): string {
 // The child loads no user/project settings, plugins, hooks, MCP servers or tools, and runs
 // in an empty folder, so it cannot capture itself or touch any repository.
 export function claudeCliObserver(opts: { model?: string; timeoutMs?: number } = {}): Observer {
-  const model = opts.model ?? process.env.AMEM_MODEL ?? DEFAULT_MODEL;
+  const model = modelName(opts.model ?? process.env.AMEM_MODEL ?? DEFAULT_MODEL);
   const timeoutMs = opts.timeoutMs ?? 240_000;
   return ({ system, prompt, schema }) =>
     new Promise((resolve, reject) => {

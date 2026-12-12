@@ -1,5 +1,7 @@
 import type { Db } from './db.ts';
-import { HIDDEN_TYPES, ICON, oneLine } from './context.ts';
+import { HIDDEN_TYPES, ICON, ago, oneLine } from './context.ts';
+import { currentBrief, hasBriefContent, localDay, pendingBriefs, renderBrief } from './brief.ts';
+import { listProjects, projectOverview } from './projects.ts';
 import { redactString, redactValue } from './redact.ts';
 import { foldEntries, isOpenItem, isOpenList, type Fields, type WorkList } from './workstate.ts';
 
@@ -91,6 +93,66 @@ export function search(db: Db, a: SearchArgs): string {
   const out = [`Matches for "${text || '*'}" (${scope}; ${mode}). Get details with get_observations([ids]); see surroundings with timeline(anchor).`];
   if (res.obs.length) out.push('Observations:', ...res.obs.map(obsLine));
   if (res.sums.length) out.push('Request summaries:', ...res.sums.map(sumLine));
+  return out.join('\n');
+}
+
+// ---- by project ------------------------------------------------------------------------------
+// Memory seen project by project: an index of projects, each project's compressed brief, and its
+// sittings. The records behind them are reached with search / timeline / get_observations.
+
+const num = (v: number) => v.toLocaleString('en-US');
+const plural = (n: number, one: string, many: string) => `${num(n)} ${n === 1 ? one : many}`;
+const clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' }).format;
+
+export function listProjectsIndex(db: Db, now = Date.now()): string {
+  const all = listProjects(db);
+  if (!all.length) return 'No projects with memory yet.';
+  const lines = all.map((p) => {
+    const brief = p.brief
+      ? p.pending
+        ? `brief from ${ago(now - p.brief.updatedAt)} (${num(p.pending)} records newer than it)`
+        : `brief from ${ago(now - p.brief.updatedAt)}`
+      : `no brief yet (${num(p.pending)} records waiting for one)`;
+    const active = p.lastAt === null ? 'never active' : `last active ${ago(now - p.lastAt)}`;
+    return `${p.project} · ${plural(p.observations, 'observation', 'observations')} · ${plural(p.summaries, 'request summary', 'request summaries')} · ${plural(p.sessions, 'session', 'sessions')} · ${active} · ${brief}`;
+  });
+  return ['Projects with memory, most recently active first. Open one with project_brief({project}):', ...lines.map((l) => `- ${l}`)].join('\n');
+}
+
+export function projectBriefText(db: Db, project: string, now = Date.now()): string {
+  const row = currentBrief(db, project);
+  if (!row || !hasBriefContent(row.brief)) {
+    const waiting = pendingBriefs(db).get(project)?.records ?? 0;
+    return waiting
+      ? `No brief for ${project} yet: ${num(waiting)} records are waiting for the next compression run. Use search({project: "${project}"}) until then.`
+      : `No brief for ${project}: nothing worth keeping has been recorded for it.`;
+  }
+  const out = [`Project brief for ${project} (compressed from memory since ${localDay(row.since_epoch)}, updated ${ago(now - row.created_at_epoch)}).`];
+  const waiting = pendingBriefs(db).get(project)?.records ?? 0;
+  if (waiting) out.push(`${num(waiting)} records written since then are not in it: search({project: "${project}"}) has the latest.`);
+  return [...out, renderBrief(row.brief)].join('\n');
+}
+
+// A sitting is one session on one day. Lines carry a summary id, so a sitting can be opened with timeline({anchor}).
+export function projectHistoryText(db: Db, project: string, limit = 12, now = Date.now()): string {
+  const o = projectOverview(db, project, now);
+  if (!o) return `No memory recorded for ${project}.`;
+  const sittings = o.days.flatMap((d) => d.sessions);
+  if (!sittings.length) return `${project} has ${num(o.observations)} observations but no sessions to list.`;
+
+  const shown = sittings.slice(0, limit);
+  const lines = shown.map((s) => {
+    const when = `${clock(s.firstAt)}–${clock(s.lastAt)}`;
+    const who = [s.session_id ? `session ${s.session_id.slice(0, 8)}` : null, s.branch && `on ${s.branch}`, s.live && 'live'].filter(Boolean).join(', ');
+    const anchor = s.anchor ? ` · S${s.anchor}` : '';
+    return `- ${localDay(s.firstAt)} ${when} · ${who} · ${plural(s.requests, 'request', 'requests')}, ${plural(s.observations, 'observation', 'observations')}${anchor}: "${oneLine(s.title ?? '(no request text)', 140)}"`;
+  });
+  const days = o.days.length === 1 ? '1 day' : `${o.days.length} days`;
+  const out = [
+    `Sittings in ${project}, newest first (${sittings.length} in total, over ${days}). Open one with timeline({anchor}) or get_observations([ids]):`,
+    ...lines,
+  ];
+  if (sittings.length > shown.length) out.push(`(${sittings.length - shown.length} older sittings not shown; pass a larger limit)`);
   return out.join('\n');
 }
 

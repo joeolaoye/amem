@@ -145,6 +145,28 @@ const MIGRATIONS: string[] = [
   CREATE INDEX idx_summaries_session ON summaries(session_id);
   CREATE INDEX idx_prompts_time ON prompts(created_at_epoch);
   `,
+  `
+  -- Each project's memory compressed into one rolling brief (src/brief.ts). Rows are versions:
+  -- the newest row of a project is its current brief. through_* are high-water marks: records
+  -- with a lower id are folded in, records above them are waiting for the next brief.
+  CREATE TABLE briefs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    through_obs_id INTEGER NOT NULL,
+    through_sum_id INTEGER NOT NULL,
+    since_epoch INTEGER NOT NULL,
+    folded INTEGER NOT NULL,
+    created_at_epoch INTEGER NOT NULL
+  );
+  CREATE INDEX idx_briefs_project ON briefs(project, id);
+  `,
+  `
+  -- Project views group observations by project and type and count prompts per project; on a
+  -- database with years of imported memory those are the most expensive scans in the viewer.
+  CREATE INDEX idx_observations_project_type ON observations(project, type, created_at_epoch);
+  CREATE INDEX idx_prompts_project ON prompts(project);
+  `,
 ];
 
 export function openDb(path: string = dbPath()): Db {

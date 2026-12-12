@@ -123,7 +123,9 @@ test('MCP handler answers initialize, lists tools, and reports tool errors witho
   assert.equal((init.result as { protocolVersion: string }).protocolVersion, '2025-06-18');
   assert.equal(handle(db, { jsonrpc: '2.0', method: 'notifications/initialized' }, 'api'), null);
   const tools = (handle(db, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, 'api')!.result as { tools: { name: string }[] }).tools;
-  assert.deepEqual(tools.map((t) => t.name), ['search', 'timeline', 'get_observations', 'save_memory', 'work_state_read', 'work_state_write']);
+  assert.deepEqual(tools.map((t) => t.name), [
+    'list_projects', 'project_brief', 'project_history', 'search', 'timeline', 'get_observations', 'save_memory', 'work_state_read', 'work_state_write',
+  ]);
   const bad = handle(db, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_observations', arguments: { ids: [] } } }, 'api')!;
   assert.equal((bad.result as { isError: boolean }).isError, true);
   const ok = handle(db, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'work_state_write', arguments: { list: 'L', fields: { k: 1 } } } }, 'api')!;

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "amem": {
+      "type": "stdio",
+      "command": "/bin/sh",
+      "args": ["${ZCODE_PLUGIN_ROOT}/hooks/amem.sh", "mcp"],
+      "env": {
+        "CLAUDE_PROJECT_DIR": "${ZCODE_PROJECT_DIR}"
+      },
+      "timeoutMs": 20000
+    }
+  }
+}

@@ -62,7 +62,7 @@ function filterParams() {
 
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1));
-  state.tab = ['timeline', 'sessions', 'work'].includes(h.get('tab')) ? h.get('tab') : 'timeline';
+  state.tab = ['timeline', 'projects', 'sessions', 'work'].includes(h.get('tab')) ? h.get('tab') : 'timeline';
   for (const k of Object.keys(state.filters)) state.filters[k] = h.get(k) || '';
 }
 function writeHash() {
@@ -86,6 +86,11 @@ async function loadStatus() {
     chips.push(el('span', { class: 'chip bad', title: s.processor.error.message }, `Processor failing ×${s.processor.error.consecutive}: ${s.processor.error.message}`));
   } else {
     chips.push(el('span', { class: 'chip' }, s.processor.lastSuccessAt ? `Processed ${ago(s.processor.lastSuccessAt)}` : 'Processor has not run yet'));
+  }
+  if (s.briefs && s.briefs.failing) {
+    chips.push(el('span', { class: 'chip warn', title: s.briefs.error.message }, 'Project briefs not updating; memory is still searchable'));
+  } else if (s.counts.briefs) {
+    chips.push(el('span', { class: 'chip' }, el('b', {}, s.counts.briefs.toLocaleString()), ` project brief${s.counts.briefs === 1 ? '' : 's'}`));
   }
   if (s.backlog.stuck) {
     chips.push(el('span', { class: 'chip warn' }, `${s.backlog.stuck} events not yet processed (oldest ${ago(s.backlog.stuckOldestAt)})`));
@@ -304,6 +309,298 @@ async function loadWork() {
   }
 }
 
+// ---- projects ------------------------------------------------------------------------------
+// One project at a time: its compressed brief at the top, then its sittings (one session on one
+// day), newest first. Opening a sitting lists the requests inside it.
+
+const BRIEF_LABELS = {
+  architecture: 'How it works', decisions: 'Decisions', gotchas: 'Gotchas', conventions: 'Conventions',
+  open_work: 'Open work', recent: 'Recent',
+};
+const dayLong = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+function dayTitle(day) {
+  // "2026-12-11" is a local calendar day; parse it as local midnight, never as UTC.
+  const [y, m, d] = day.split('-').map(Number);
+  return dayLong.format(new Date(y, m - 1, d));
+}
+const count = (n) => Number(n).toLocaleString();
+
+let projectRows = [];
+
+async function loadProjects() {
+  try {
+    const rows = await api('/api/projects');
+    projectRows = rows;
+    renderProjectList();
+    if (rows.length && !rows.some((r) => r.project === state.filters.project)) {
+      // Nothing chosen (or a link to a project that is gone): open the most recent one.
+      selectProject(rows[0].project, { push: false });
+    } else if (state.filters.project) {
+      loadProject(state.filters.project);
+    }
+  } catch (e) {
+    $('projects').replaceChildren(el('div', { class: 'error' }, `Could not load projects: ${e.message}`));
+  }
+}
+
+function renderProjectList() {
+  const q = $('p-search').value.trim().toLowerCase();
+  const shown = projectRows.filter((p) => !q || p.project.toLowerCase().includes(q) || p.cwds.some((c) => c.toLowerCase().includes(q)));
+  if (!shown.length) {
+    $('projects').replaceChildren(el('div', { class: 'empty' }, projectRows.length ? 'No project matches that filter.' : 'No memory recorded yet.'));
+    return;
+  }
+  $('projects').replaceChildren(...shown.map((p) => {
+    const selected = p.project === state.filters.project;
+    const b = el('button', {
+      class: `pitem${selected ? ' selected' : ''}`, type: 'button', role: 'listitem',
+      'aria-current': selected ? 'true' : 'false',
+    },
+      el('span', { class: 'pname' }, p.project),
+      el('span', { class: 'pmeta' }, `${count(p.observations)} obs · ${count(p.summaries)} req · ${count(p.sessions)} sessions`),
+      el('span', { class: 'pmeta' }, p.lastAt ? `active ${ago(p.lastAt)}` : 'no activity'),
+      briefBadge(p),
+    );
+    b.addEventListener('click', () => selectProject(p.project));
+    return b;
+  }));
+}
+
+function briefBadge(p) {
+  if (!p.brief) return el('span', { class: 'badge todo' }, p.pending ? `${count(p.pending)} waiting` : 'no brief');
+  if (p.brief.empty) return el('span', { class: 'badge' }, 'brief empty');
+  if (p.pending) return el('span', { class: 'badge warn' }, `brief +${count(p.pending)} new`);
+  return el('span', { class: 'badge ok' }, 'brief current');
+}
+
+function selectProject(name, { push = true } = {}) {
+  state.filters.project = name || '';
+  $('f-project').value = state.filters.project;
+  if (push) writeHash();
+  renderProjectList();
+  if (name) loadProject(name);
+}
+
+async function loadProject(name) {
+  const box = $('project-detail');
+  box.replaceChildren(el('div', { class: 'empty' }, 'Loading…'));
+  try {
+    const p = await api('/api/project', { project: name });
+    box.replaceChildren(projectHead(p), briefBlock(p), sittingsBlock(p));
+    // Record what is on screen, so the poll below does not replace a panel that is already current
+    // (which would close open sittings and throw away scroll position).
+    projectSig = projectSignature(p);
+  } catch (e) {
+    box.replaceChildren(el('div', { class: 'error' }, `Could not load ${name}: ${e.message}`));
+  }
+}
+
+// What the panel shows. A new sitting always means new summaries or observations, so the counts in
+// the list payload are enough to notice one; the project payload adds nothing the list lacks.
+function projectSignature(p) {
+  return `${p.observations}:${p.summaries}:${p.pending}:${p.brief?.updatedAt ?? 0}`;
+}
+
+function projectHead(p) {
+  const plural = (n, word) => `${count(n)} ${word}${n === 1 ? '' : 's'}`;
+  const chips = [
+    el('span', { class: 'chip' }, el('b', {}, count(p.observations)), p.observations === 1 ? ' observation' : ' observations'),
+    el('span', { class: 'chip' }, el('b', {}, count(p.summaries)), p.summaries === 1 ? ' request' : ' requests'),
+    el('span', { class: 'chip' }, el('b', {}, count(p.sessions)), p.sessions === 1 ? ' session' : ' sessions'),
+    el('span', { class: 'chip' }, el('b', {}, plural(p.days.length, 'day'))),
+    p.lastAt && el('span', { class: 'chip' }, `last active ${ago(p.lastAt)}`),
+    p.firstAt && el('span', { class: 'chip' }, `first ${ago(p.firstAt)}`),
+  ].filter(Boolean);
+  const where = [
+    ...p.cwds.slice(0, 2).map((c) => el('code', { class: 'path' }, c)),
+    ...p.branches.slice(0, 4).map((b) => el('span', { class: 'badge' }, b)),
+  ];
+  return el('div', { class: 'phead' },
+    el('h1', {}, p.project),
+    where.length ? el('div', { class: 'where' }, ...where) : null,
+    el('div', { class: 'health' }, ...chips),
+    el('div', { class: 'jump' },
+      el('button', { class: 'ghost', type: 'button', onclick: () => openInTimeline(p.project) }, 'Open in timeline'),
+      el('button', { class: 'ghost', type: 'button', onclick: () => openInWork(p.project) }, 'Work state'),
+    ),
+  );
+}
+
+function openInTimeline(name) {
+  state.filters = { q: '', project: name, type: '', from: '', to: '' };
+  syncInputs();
+  showTab('timeline');
+}
+function openInWork(name) {
+  state.filters = { q: '', project: name, type: '', from: '', to: '' };
+  syncInputs();
+  showTab('work');
+}
+
+function briefBlock(p) {
+  const section = el('section', { class: 'brief' });
+  const head = el('div', { class: 'brief-head' },
+    el('h2', {}, 'Project brief'),
+    p.brief
+      ? el('span', { class: 'meta' }, `updated ${ago(p.brief.updatedAt)} · memory since ${dayTitle(localDay(p.brief.since))}`)
+      : null,
+    p.pending ? el('span', { class: 'badge warn' }, `${count(p.pending)} not in it yet`) : null,
+  );
+  section.append(head);
+  if (!p.brief) {
+    section.append(el('p', { class: 'muted' },
+      p.pending
+        ? `${count(p.pending)} records are waiting for the first brief of this project. Until it is written, the sittings below are the memory.`
+        : 'Nothing worth keeping has been recorded for this project, so it has no brief.'));
+    return section;
+  }
+  const b = p.brief.brief;
+  if (b.overview) section.append(el('p', { class: 'overview' }, b.overview));
+  const grid = el('div', { class: 'brief-grid' });
+  for (const [key, title] of Object.entries(BRIEF_LABELS)) {
+    const items = b[key] || [];
+    if (!items.length) continue;
+    grid.append(el('div', { class: 'brief-col' }, el('h4', {}, title), el('ul', {}, items.map((s) => el('li', {}, s)))));
+  }
+  if (grid.children.length) section.append(grid);
+  return section;
+}
+
+// "2026-12-11" in this browser's local calendar, matching the day the server grouped by.
+function localDay(at) {
+  const d = new Date(at);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function sittingsBlock(p) {
+  const section = el('section', { class: 'sittings' });
+  section.append(el('div', { class: 'brief-head' }, el('h2', {}, 'Sittings'), el('span', { class: 'meta' }, `${count(p.days.length)} days, newest first`)));
+  if (!p.days.length) {
+    section.append(el('p', { class: 'muted' }, 'No request summaries or observations yet.'));
+    return section;
+  }
+  const wrap = el('div', { class: 'days' });
+  for (const d of p.days) {
+    const rows = el('div', { class: 'rows' });
+    for (const s of d.sessions) rows.append(sittingRow(p.project, s));
+    wrap.append(el('div', { class: 'day-group' }, el('div', { class: 'day' }, el('h2', {}, dayTitle(d.day)), el('span', {}, `${d.sessions.length} sitting${d.sessions.length === 1 ? '' : 's'}`)), rows));
+  }
+  section.append(wrap);
+  return section;
+}
+
+function sittingRow(project, s) {
+  const row = el('div', { class: 'row' });
+  const detailId = `ps-${project}-${s.day}-${s.session_id || 'none'}`.replace(/[^\w-]/g, '_');
+  const when = `${timeFmt.format(new Date(s.firstAt))}–${timeFmt.format(new Date(s.lastAt))}`;
+  const head = el('button', { class: 'row-head', type: 'button', 'aria-expanded': 'false', 'aria-controls': detailId },
+    el('span', { class: 'time' }, when),
+    el('span', { class: 'icon summary', 'aria-hidden': 'true' }, 'S'),
+    el('span', {},
+      el('div', { class: 'title' }, s.title || '(no request text)'),
+      el('div', { class: 'meta' }, [
+        s.session_id ? `session ${s.session_id.slice(0, 8)}` : 'no session id',
+        `${s.requests} request${s.requests === 1 ? '' : 's'}`,
+        `${s.observations} observations`,
+        s.branch && `on ${s.branch}`,
+      ].filter(Boolean).join(' · ')),
+    ),
+    el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'),
+  );
+  // append() would print a null child as the text "null"; only add the badge when there is one.
+  if (s.live) head.append(el('span', { class: 'badge live' }, 'live'));
+  head.addEventListener('click', async () => {
+    const open = head.getAttribute('aria-expanded') === 'true';
+    const existing = row.querySelector('.detail');
+    head.setAttribute('aria-expanded', String(!open));
+    if (existing) {
+      existing.hidden = open;
+      return;
+    }
+    const detail = el('div', { class: 'detail', id: detailId }, el('p', { class: 'muted' }, 'Loading…'));
+    row.append(detail);
+    try {
+      const data = await api('/api/project-session', { project, session: s.session_id || '', day: s.day });
+      detail.replaceChildren(...requestNodes(data.requests));
+    } catch (e) {
+      detail.replaceChildren(el('p', { class: 'error' }, `Could not load this sitting: ${e.message}`));
+    }
+  });
+  row.append(head);
+  return row;
+}
+
+function requestNodes(requests) {
+  if (!requests.length) return [el('p', { class: 'muted' }, 'No requests recorded in this sitting.')];
+  const out = [];
+  for (const r of requests) {
+    const block = el('div', { class: 'request' });
+    block.append(el('div', { class: 'req-head' },
+      el('span', { class: 'time' }, timeFmt.format(new Date(r.at))),
+      el('span', { class: 'req-title' }, r.summary?.request || '(no request summary)'),
+      r.summaries > 1 ? el('span', { class: 'badge' }, `${r.summaries} summaries`) : null,
+    ));
+    if (r.summary) block.append(summaryDetail(r.summary.id));
+    if (r.observations.length) {
+      block.append(el('ul', { class: 'obs-list' }, r.observations.map((o) => observationItem(o))));
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+// The summary text is loaded only when its request is looked at.
+function summaryDetail(id) {
+  const box = el('div', { class: 'sum-text' });
+  const load = async () => {
+    try {
+      const d = await api('/api/item', { kind: 'summary', id });
+      box.replaceChildren(...[['investigated', 'Looked at'], ['learned', 'Learned'], ['completed', 'Completed'], ['next_steps', 'Next steps'], ['notes', 'Notes']]
+        .filter(([k]) => d[k])
+        .map(([k, label]) => el('p', {}, el('b', {}, `${label}: `), d[k])));
+      if (!box.children.length) box.append(el('p', { class: 'muted' }, 'This summary has no further text.'));
+    } catch (e) {
+      box.replaceChildren(el('p', { class: 'error' }, `Could not load summary: ${e.message}`));
+    }
+  };
+  load();
+  return box;
+}
+
+function observationItem(o) {
+  const li = el('li', {},
+    el('span', { class: `icon ${o.type}`, 'aria-hidden': 'true' }, ICON[o.type] || '·'),
+    el('span', { class: 'obs-body' },
+      el('div', { class: 'obs-title' }, o.title || '(untitled)'),
+      o.subtitle ? el('div', { class: 'meta' }, o.subtitle) : null,
+      el('div', { class: 'meta' }, label(o.type)),
+    ),
+    el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'),
+  );
+  li.tabIndex = 0;
+  li.setAttribute('role', 'button');
+  li.setAttribute('aria-expanded', 'false');
+  const toggle = async () => {
+    const open = li.getAttribute('aria-expanded') === 'true';
+    const existing = li.querySelector('.detail');
+    li.setAttribute('aria-expanded', String(!open));
+    if (existing) {
+      existing.hidden = open;
+      return;
+    }
+    const detail = el('div', { class: 'detail' });
+    li.append(detail);
+    try {
+      detail.append(detailNode(await api('/api/item', { kind: 'observation', id: o.id })));
+    } catch (e) {
+      detail.append(el('p', { class: 'error' }, `Could not load: ${e.message}`));
+    }
+  };
+  li.addEventListener('click', toggle);
+  li.addEventListener('keydown', (e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggle()));
+  return li;
+}
+
 // ---- wiring --------------------------------------------------------------------------------
 
 function showTab(tab) {
@@ -311,6 +608,7 @@ function showTab(tab) {
   for (const b of document.querySelectorAll('[role=tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
   for (const p of document.querySelectorAll('.tab-panel')) p.hidden = p.id !== `tab-${tab}`;
   writeHash();
+  if (tab === 'projects') loadProjects();
   if (tab === 'sessions') loadSessions();
   if (tab === 'work') loadWork();
 }
@@ -321,6 +619,7 @@ function applyFilters() {
   };
   writeHash();
   loadFeed(true);
+  if (state.tab === 'projects') loadProjects();
   if (state.tab === 'sessions') loadSessions();
   if (state.tab === 'work') loadWork();
 }
@@ -361,6 +660,7 @@ function init() {
     applyFilters();
   });
   $('w-closed').addEventListener('change', loadWork);
+  $('p-search').addEventListener('input', renderProjectList);
   $('new-banner').addEventListener('click', () => {
     appendRows(state.pending, { prepend: true, fresh: true });
     state.pending = [];
@@ -377,7 +677,10 @@ function init() {
 
   setInterval(async () => {
     try {
-      await Promise.all([loadStatus(), state.tab === 'timeline' ? pollFeed() : state.tab === 'sessions' ? loadSessions() : null]);
+      await Promise.all([
+        loadStatus(),
+        state.tab === 'timeline' ? pollFeed() : state.tab === 'sessions' ? loadSessions() : state.tab === 'projects' ? pollProject() : null,
+      ]);
       $('live').classList.remove('off');
       $('live-text').textContent = 'Live';
     } catch {
@@ -385,5 +688,17 @@ function init() {
       $('live-text').textContent = 'Offline';
     }
   }, POLL_MS);
+}
+
+// New memory shows up in the list and brief without a reload; an open sitting is left alone.
+let projectSig = '';
+async function pollProject() {
+  const rows = await api('/api/projects');
+  projectRows = rows;
+  renderProjectList();
+  if (!state.filters.project) return;
+  const p = rows.find((r) => r.project === state.filters.project);
+  if (!p || projectSignature(p) === projectSig) return;
+  loadProject(state.filters.project);
 }
 document.addEventListener('DOMContentLoaded', init);

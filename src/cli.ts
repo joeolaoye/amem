@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { amemHome, dbPath, openDb, setMeta, type Db } from './db.ts';
 import { drainSpool, spoolEvent, toEvent, writeEvent, type HookInput } from './capture.ts';
 import { buildContext } from './context.ts';
+import { pendingBriefs, refreshBriefs } from './brief.ts';
+import { listProjectsIndex, projectBriefText, projectHistoryText } from './recall.ts';
 import { repoInfo } from './project.ts';
 import { defaultClaudeMemDb, importClaudeMem } from './import-claude-mem.ts';
 import { processEvents } from './processor.ts';
@@ -182,6 +184,39 @@ async function main(argv: string[]): Promise<number> {
         force: args.includes('--force'),
         maxTurns: limit ? Number(limit) : undefined,
       });
+      // Compression runs after the turn capture and never blocks it: a failing brief leaves the
+      // current ones in use, and the records simply wait for the next run.
+      const brief = await refreshBriefs(db, { observer: claudeCliObserver(), force: args.includes('--force') });
+      db.close();
+      process.stdout.write(`${new Date().toISOString()} ${JSON.stringify({ ...result, brief })}\n`);
+      return result.status === 'failed' || brief.status === 'failed' ? 1 : 0;
+    }
+    case 'brief': {
+      const db = openDb();
+      if (args.includes('--pending')) {
+        const pending = [...pendingBriefs(db).values()];
+        db.close();
+        process.stdout.write(`${JSON.stringify({ pending }, null, 2)}\n`);
+        return 0;
+      }
+      const project = flag(args, '--project');
+      if (args.includes('--show')) {
+        process.stdout.write(`${project ? projectBriefText(db, project) : listProjectsIndex(db)}\n`);
+        db.close();
+        return 0;
+      }
+      if (args.includes('--history')) {
+        if (!project) throw new Error('--history needs --project');
+        process.stdout.write(`${projectHistoryText(db, project, Number(flag(args, '--limit') ?? 20))}\n`);
+        db.close();
+        return 0;
+      }
+      const result = await refreshBriefs(db, {
+        observer: claudeCliObserver(),
+        force: args.includes('--force'),
+        project,
+        chars: flag(args, '--chars') ? Number(flag(args, '--chars')) : undefined,
+      });
       db.close();
       process.stdout.write(`${new Date().toISOString()} ${JSON.stringify(result)}\n`);
       return result.status === 'failed' ? 1 : 0;
@@ -194,6 +229,7 @@ async function main(argv: string[]): Promise<number> {
         writeFileSync(path, launchdPlist(job), { mode: 0o644 });
         process.stdout.write(`wrote ${path}\n  load: launchctl bootstrap gui/$(id -u) ${path}\n`);
       }
+      process.stdout.write(`\nFor ZCode, the plugin in plugin/ registers the same hooks and the MCP server;\ninstall it from the marketplace catalog in marketplace/ instead of these jobs.\n`);
       return 0;
     }
     case 'uninstall-launchd': {
@@ -219,18 +255,22 @@ async function main(argv: string[]): Promise<number> {
     case 'stats': {
       const db = openDb();
       const counts = Object.fromEntries(
-        ['events', 'sessions', 'prompts', 'observations', 'summaries', 'work_state_entries'].map((t) => [
+        ['events', 'sessions', 'prompts', 'observations', 'summaries', 'work_state_entries', 'briefs'].map((t) => [
           t,
           (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n,
         ]),
       );
-      process.stdout.write(`${JSON.stringify({ db: dbPath(), ...counts }, null, 2)}\n`);
+      const projects = (db.prepare('SELECT count(DISTINCT project) AS n FROM observations').get() as { n: number }).n;
+      const pending = [...pendingBriefs(db).values()].reduce((n, p) => n + p.records, 0);
+      process.stdout.write(`${JSON.stringify({ db: dbPath(), ...counts, projects, briefsPending: pending }, null, 2)}\n`);
       db.close();
       return 0;
     }
     default:
       process.stderr.write(
         'usage: amem hook <Event> [--no-context] | context [--project P | --cwd DIR] | process [--force] [--limit N]\n' +
+          '       | brief [--force] [--project P] [--chars N] | brief --show [--project P] | brief --history --project P\n' +
+          '       | brief --pending\n' +
           '       | compare [--since DATE] [--samples N] [--json] | sync-work-state [--db PATH]\n' +
           '       | viewer [--port N] | mcp | install-launchd | uninstall-launchd | import-claude-mem [--db PATH] | stats\n',
       );

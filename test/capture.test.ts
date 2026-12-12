@@ -136,3 +136,77 @@ test('spooled events replay once; torn lines are parked', () => {
   assert.ok(readFileSync(`${spoolPath()}.bad`, 'utf8').includes('"torn"'));
   assert.equal((db.prepare("SELECT count(*) n FROM events WHERE session_id = 'sp'").get() as { n: number }).n, 2);
 });
+
+// ZCode spreads its own camelCase event object into the hook input and adds the Claude Code
+// snake_case names beside it, so tool input and output arrive twice. Both copies must be treated
+// the same way, or dropped content survives in the other spelling.
+
+test('ZCode camelCase duplicates are folded in, not stored twice', () => {
+  const e = toEvent(
+    {
+      session_id: 's',
+      cwd: repo,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      toolName: 'Read',
+      tool_input: { file_path: '/r/a.ts' },
+      toolInput: { file_path: '/r/a.ts' },
+      tool_response: 'const a = 1',
+      toolResponse: 'const a = 1',
+    },
+    'PostToolUse',
+  );
+  assert.equal(e.tool_name, 'Read');
+  assert.equal(e.payload.tool_response, 'const a = 1');
+  assert.deepEqual(e.payload.tool_input, { file_path: '/r/a.ts' });
+  for (const gone of ['toolInput', 'toolResponse', 'toolName']) assert.ok(!(gone in e.payload), `${gone} should be folded in`);
+});
+
+test('a secret file is dropped under either spelling, so the duplicate cannot leak it', () => {
+  const e = toEvent(
+    {
+      session_id: 's',
+      cwd: repo,
+      hook_event_name: 'PostToolUse',
+      toolName: 'Read',
+      toolInput: { file_path: join(repo, '.env'), content: 'X=1' },
+      toolResponse: 'AWS_SECRET_ACCESS_KEY=abcd1234',
+    },
+    'PostToolUse',
+  );
+  assert.equal(e.payload.tool_response, REDACTED);
+  assert.equal((e.payload.tool_input as Record<string, unknown>).content, REDACTED);
+  const stored = JSON.stringify(e.payload);
+  assert.doesNotMatch(stored, /AWS_SECRET|abcd1234|toolInput|toolResponse|toolName/);
+});
+
+test('ZCode responseText becomes the assistant final message; transcriptPath is dropped', () => {
+  const e = toEvent(
+    {
+      session_id: 's',
+      cwd: repo,
+      hook_event_name: 'Stop',
+      responseText: 'All done: fixed the bug.',
+      responsePreview: 'All done: fix…',
+      stop_hook_active: false,
+      transcriptPath: '/tmp/zcode-hook/transcript.jsonl',
+      transcript_path: '/tmp/zcode-hook/transcript.jsonl',
+    },
+    'Stop',
+  );
+  assert.equal(e.payload.last_assistant_message, 'All done: fixed the bug.');
+  assert.ok(!('responseText' in e.payload) && !('responsePreview' in e.payload));
+  assert.ok(!('transcriptPath' in e.payload) && !('transcript_path' in e.payload));
+});
+
+test('ZCode session and tool fields match what the rest of amem reads', () => {
+  // ZCode also sends agentName/toolCallId/mode/attachmentsSummary; they are kept as context.
+  const e = toEvent(
+    { session_id: 'z1', cwd: repo, hook_event_name: 'UserPromptSubmit', prompt: 'do it', agentName: 'zcode', mode: 'yolo' },
+    'UserPromptSubmit',
+  );
+  assert.equal(e.session_id, 'z1');
+  assert.equal(e.payload.prompt, 'do it');
+  assert.equal(e.payload.agentName, 'zcode');
+  assert.equal(e.event, 'UserPromptSubmit');
+});
