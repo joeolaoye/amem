@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMeta, type Db } from './db.ts';
 import { briefHealth } from './brief.ts';
-import { isDay, listProjects, projectOverview, sessionRequests } from './projects.ts';
+import { countProjects, isDay, listProjects, projectOverview, sessionRequests } from './projects.ts';
 import { ftsQuery } from './recall.ts';
 import { foldEntries, isOpenItem, isOpenList } from './workstate.ts';
 import { stuckBacklog } from './context.ts';
@@ -205,7 +205,7 @@ export function status(db: Db, now = Date.now()): Record<string, unknown> {
       prompts: n('SELECT count(*) AS n FROM prompts'),
       sessions: n('SELECT count(*) AS n FROM sessions'),
       today: n("SELECT count(*) AS n FROM observations WHERE created_at_epoch >= ?", new Date(now).setHours(0, 0, 0, 0)),
-      projects: n('SELECT count(DISTINCT project) AS n FROM observations'),
+      projects: countProjects(db),
       briefs: n('SELECT count(DISTINCT project) AS n FROM briefs'),
     },
     backlog: { events: backlog.n, oldestAt: backlog.t, stuck: stuck.n, stuckOldestAt: stuck.t },

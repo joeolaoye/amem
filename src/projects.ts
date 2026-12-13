@@ -105,6 +105,22 @@ export function listProjects(db: Db): ProjectSummary[] {
   return [...byName.values()].sort((a, b) => (b.lastAt ?? -1) - (a.lastAt ?? -1) || a.project.localeCompare(b.project));
 }
 
+// Projects are known through any memory table, not just observations: a request summary with no
+// observations still belongs to a project. The Projects view and the stats headline use this.
+export function countProjects(db: Db): number {
+  return (
+    db.prepare(
+      `SELECT count(*) AS n FROM (
+         SELECT project FROM observations WHERE type NOT IN ${HIDDEN}
+         UNION SELECT project FROM summaries WHERE request IS NOT NULL
+         UNION SELECT project FROM prompts
+         UNION SELECT project FROM sessions
+         UNION SELECT project FROM work_state_entries
+       )`,
+    ).get() as { n: number }
+  ).n;
+}
+
 export type SessionDay = {
   session_id: string | null;
   day: string;

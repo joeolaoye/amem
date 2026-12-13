@@ -8,6 +8,7 @@ import { drainSpool, spoolEvent, toEvent, writeEvent, type HookInput } from './c
 import { buildContext } from './context.ts';
 import { pendingBriefs, refreshBriefs } from './brief.ts';
 import { listProjectsIndex, projectBriefText, projectHistoryText } from './recall.ts';
+import { countProjects } from './projects.ts';
 import { repoInfo } from './project.ts';
 import { defaultClaudeMemDb, importClaudeMem } from './import-claude-mem.ts';
 import { processEvents } from './processor.ts';
@@ -260,7 +261,7 @@ async function main(argv: string[]): Promise<number> {
           (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n,
         ]),
       );
-      const projects = (db.prepare('SELECT count(DISTINCT project) AS n FROM observations').get() as { n: number }).n;
+      const projects = countProjects(db);
       const pending = [...pendingBriefs(db).values()].reduce((n, p) => n + p.records, 0);
       process.stdout.write(`${JSON.stringify({ db: dbPath(), ...counts, projects, briefsPending: pending }, null, 2)}\n`);
       db.close();

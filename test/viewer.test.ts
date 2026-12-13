@@ -96,6 +96,12 @@ test('API serves status, item, sessions and work', async () => {
   assert.deepEqual(JSON.parse((await get('/api/work')).body), []);
 });
 
+test('the project count includes projects known only through request summaries', async () => {
+  db.prepare("INSERT INTO summaries(id, session_id, project, request, created_at_epoch) VALUES (8, 's1', 'sumonly', 'Only a request, no observations', ?)").run(T0);
+  const st = await json('/api/status');
+  assert.equal((st.counts as Record<string, number>).projects, 3); // api, web and sumonly
+});
+
 test('page and assets are served with a strict content security policy', async () => {
   const page = await get('/');
   assert.equal(page.status, 200);
