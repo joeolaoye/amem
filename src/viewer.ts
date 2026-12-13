@@ -93,7 +93,33 @@ const SQL_FEED_PROMPT = `SELECT 'prompt' AS kind, t.id, t.created_at_epoch AS at
 // Feed order: newest first, then a stable order for rows sharing a timestamp.
 const feedOrder = (a: FeedRow, b: FeedRow) => b.at - a.at || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.id - a.id;
 
-export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
+type FeedQueries = {
+  observation: ReturnType<Db['prepare']>;
+  observationSearch: ReturnType<Db['prepare']>;
+  summary: ReturnType<Db['prepare']>;
+  summarySearch: ReturnType<Db['prepare']>;
+  prompt: ReturnType<Db['prepare']>;
+};
+
+// The statement text is fixed, so each database prepares it once and the feed reuses it. Preparing
+// here, away from request data, keeps the request path free of SQL construction.
+const QUERIES = new WeakMap<Db, FeedQueries>();
+function feedQueries(db: Db): FeedQueries {
+  const cached = QUERIES.get(db);
+  if (cached) return cached;
+  const made: FeedQueries = {
+    observation: db.prepare(SQL_FEED_OBSERVATION),
+    observationSearch: db.prepare(SQL_FEED_OBSERVATION_SEARCH),
+    summary: db.prepare(SQL_FEED_SUMMARY),
+    summarySearch: db.prepare(SQL_FEED_SUMMARY_SEARCH),
+    prompt: db.prepare(SQL_FEED_PROMPT),
+  };
+  for (const stmt of Object.values(made)) stmt.setAllowUnknownNamedParameters(true); // each statement uses a different subset of the parameters
+  QUERIES.set(db, made);
+  return made;
+}
+
+function feedWith(queries: FeedQueries, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
   const project = q.get('project') || null;
   const type = q.get('type') || null; // an observation type, or 'summary' / 'prompt'
   const from = int(q.get('from'), 'from') ?? null;
@@ -107,7 +133,7 @@ export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: stri
   let cAt: number | null = null, cKind = 0, cId = 0;
   const cursor = q.get('before');
   if (cursor) {
-    const m = /^(\d+):(\d):(\d+)$/.exec(cursor);
+    const m = cursor.match(/^(\d+):(\d):(\d+)$/);
     if (!m) throw new BadRequest('bad cursor');
     [cAt, cKind, cId] = [Number(m[1]), Number(m[2]), Number(m[3])];
   }
@@ -115,7 +141,7 @@ export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: stri
   let aAt: number | null = null, aKind = 0, aId = 0;
   const after = q.get('after');
   if (after) {
-    const m = /^(\d+):(\d):(\d+)$/.exec(after);
+    const m = after.match(/^(\d+):(\d):(\d+)$/);
     if (!m) throw new BadRequest('bad after');
     [aAt, aKind, aId] = [Number(m[1]), Number(m[2]), Number(m[3])];
   }
@@ -124,22 +150,25 @@ export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: stri
   // merged here. Sorting one union of all three would read every row of every table.
   const like = text ? '%' + text.replace(/[\\%_]/g, (c) => '\\' + c) + '%' : null;
   const params = { project, from, to, cAt, cKind, cId, aAt, aKind, aId, limit, obsType: type, match, like };
-  const page = (sql: string, kind: Kind): FeedRow[] => {
-    const stmt = db.prepare(sql);
-    stmt.setAllowUnknownNamedParameters(true); // each statement uses a different subset of the parameters
-    return stmt.all({ ...params, kindOrder: KIND_ORDER[kind] }) as FeedRow[];
-  };
+  const run = (stmt: ReturnType<Db['prepare']>, kind: Kind): FeedRow[] =>
+    stmt.all({ ...params, kindOrder: KIND_ORDER[kind] }) as FeedRow[];
   const items: FeedRow[] = [];
   if (!type || (type !== 'summary' && type !== 'prompt')) {
-    items.push(...page(match ? SQL_FEED_OBSERVATION_SEARCH : SQL_FEED_OBSERVATION, 'observation'));
+    items.push(...(match ? run(queries.observationSearch, 'observation') : run(queries.observation, 'observation')));
   }
-  if (!type || type === 'summary') items.push(...page(match ? SQL_FEED_SUMMARY_SEARCH : SQL_FEED_SUMMARY, 'summary'));
-  if (!type || type === 'prompt') items.push(...page(SQL_FEED_PROMPT, 'prompt'));
+  if (!type || type === 'summary') {
+    items.push(...(match ? run(queries.summarySearch, 'summary') : run(queries.summary, 'summary')));
+  }
+  if (!type || type === 'prompt') items.push(...run(queries.prompt, 'prompt'));
 
   items.sort(feedOrder);
   const merged = items.slice(0, limit);
   const last = merged[merged.length - 1];
   return { items: merged, next: merged.length === limit && last ? `${last.at}:${KIND_ORDER[last.kind]}:${last.id}` : null };
+}
+
+export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
+  return feedWith(feedQueries(db), q);
 }
 
 function parseList(v: unknown): unknown {
@@ -262,6 +291,7 @@ function send(res: ServerResponse, code: number, body: unknown, type = 'applicat
 
 export function createViewer(db: Db, port: number): Server {
   const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  const queries = feedQueries(db);
   return createServer((req: IncomingMessage, res: ServerResponse) => {
     try {
       if (!allowedHosts.has(String(req.headers.host))) return send(res, 421, { error: 'wrong host' });
@@ -272,7 +302,7 @@ export function createViewer(db: Db, port: number): Server {
       const q = url.searchParams;
       switch (url.pathname) {
         case '/api/feed':
-          return send(res, 200, feed(db, q));
+          return send(res, 200, feedWith(queries, q));
         case '/api/item': {
           const found = item(db, q.get('kind') ?? '', int(q.get('id'), 'id', 0)!);
           return found ? send(res, 200, found) : send(res, 404, { error: 'not found' });

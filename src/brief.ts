@@ -195,10 +195,12 @@ function strings(json: unknown): string[] {
 }
 
 type SumRow = { id: number; created_at_epoch: number; request: string | null; investigated: string | null; learned: string | null; completed: string | null; next_steps: string | null };
-type ObsRow = { id: number; created_at_epoch: number; type: string; title: string | null; subtitle: string | null; facts: string | null; source: string };
+type ObsRow = { id: number; created_at_epoch: number; type: string; title: string | null; subtitle: string | null; narrative: string | null; facts: string | null; source: string };
 
 const SUM_COLS = 'id, created_at_epoch, request, investigated, learned, completed, next_steps';
-const OBS_COLS = 'id, created_at_epoch, type, title, subtitle, facts, source';
+const OBS_COLS = 'id, created_at_epoch, type, title, subtitle, narrative, facts, source';
+// A saved note keeps its text in narrative; the title is only the first 100 characters of it.
+const NOTE_MAX = 1_200;
 
 function summaryLine(r: SumRow): string {
   const parts = [`REQUEST ${flat(r.request, 300)}`];
@@ -212,7 +214,9 @@ function summaryLine(r: SumRow): string {
 function observationLine(r: ObsRow): string {
   const facts = strings(r.facts).slice(0, 3).map((f) => flat(f, 160)).filter(Boolean);
   const sub = flat(r.subtitle, 120);
-  return `[${localDay(r.created_at_epoch)}] ${r.type}: ${flat(r.title, 160)}${sub ? ` — ${sub}` : ''}${facts.length ? ` | facts: ${facts.join('; ')}` : ''}${r.source === 'manual' ? ' [saved by the user]' : ''}`;
+  // A saved note's body is its content; without it the model only sees the first 100 characters.
+  const note = r.source === 'manual' ? flat(redactString(r.narrative ?? ''), NOTE_MAX) : '';
+  return `[${localDay(r.created_at_epoch)}] ${r.type}: ${flat(r.title, 160)}${sub ? ` — ${sub}` : ''}${note ? ` | note: ${note}` : ''}${facts.length ? ` | facts: ${facts.join('; ')}` : ''}${r.source === 'manual' ? ' [saved by the user]' : ''}`;
 }
 
 // Takes the whole list when it fits. Otherwise it keeps the newest items and spreads the rest of
@@ -238,9 +242,10 @@ function sample<T extends Sized>(rows: T[], budget: number, keepNewest: number):
   return out.sort((a, b) => a.at - b.at);
 }
 
-// No brief yet. The first one is built from a sample of the whole history, in three pools so no
+// No brief yet. The first one is built from a sample of the whole history, in four pools so no
 // kind of memory crowds out another: request summaries (what was asked and completed), decisions,
-// gotchas and security notes (the parts that stay relevant for months), then every other finding.
+// gotchas and security notes (the parts that stay relevant for months), notes the developer saved
+// (always kept, never sampled away), then every other finding.
 function coldStart(db: Db, project: string, maxChars: number): Mat | null {
   const maxObs = (db.prepare(`SELECT max(id) AS n FROM observations WHERE project = ? AND type NOT IN ${HIDDEN}`).get(project) as { n: number | null }).n;
   const maxSum = (db.prepare('SELECT max(id) AS n FROM summaries WHERE project = ? AND request IS NOT NULL').get(project) as { n: number | null }).n;
@@ -256,17 +261,23 @@ function coldStart(db: Db, project: string, maxChars: number): Mat | null {
   ).map((r) => ({ r, id: r.id, at: r.created_at_epoch, chars: observationLine(r).length }));
   const sums = (db.prepare(`SELECT ${SUM_COLS} FROM summaries WHERE project = ? AND id <= ? AND request IS NOT NULL ORDER BY id`).all(project, maxSum ?? 0) as SumRow[])
     .map((r) => ({ r, id: r.id, at: r.created_at_epoch, chars: summaryLine(r).length }));
-  const durable = pick(`SELECT ${OBS_COLS} FROM observations WHERE project = ? AND id <= ? AND type IN ${DURABLE} ORDER BY id`);
-  const rest = pick(`SELECT ${OBS_COLS} FROM observations WHERE project = ? AND id <= ? AND type NOT IN ${DURABLE} AND type NOT IN ${HIDDEN} ORDER BY id`);
+  const durable = pick(`SELECT ${OBS_COLS} FROM observations WHERE project = ? AND id <= ? AND type IN ${DURABLE} AND source != 'manual' ORDER BY id`);
+  const rest = pick(`SELECT ${OBS_COLS} FROM observations WHERE project = ? AND id <= ? AND type NOT IN ${DURABLE} AND type NOT IN ${HIDDEN} AND source != 'manual' ORDER BY id`);
+  const saved = pick(`SELECT ${OBS_COLS} FROM observations WHERE project = ? AND id <= ? AND source = 'manual' ORDER BY id`);
 
   const pickedSums = sample(sums, Math.floor(maxChars * 0.4), 12);
   let used = pickedSums.reduce((n, x) => n + x.chars, 0);
+  // Every saved note goes in: the high-water mark below covers the whole history, so one left out
+  // here would never be folded into a later brief.
+  const pickedSaved = saved;
+  used += pickedSaved.reduce((n, x) => n + x.chars, 0);
   const pickedDurable = sample(durable, Math.floor(maxChars * 0.3), 8);
   used += pickedDurable.reduce((n, x) => n + x.chars, 0);
-  const pickedRest = sample(rest, maxChars - used, 12);
+  const pickedRest = sample(rest, Math.max(0, maxChars - used), 12);
 
   const lines = [
     ...pickedSums.map((x) => ({ at: x.at, line: summaryLine(x.r) })),
+    ...pickedSaved.map((x) => ({ at: x.at, line: observationLine(x.r) })),
     ...pickedDurable.map((x) => ({ at: x.at, line: observationLine(x.r) })),
     ...pickedRest.map((x) => ({ at: x.at, line: observationLine(x.r) })),
   ].sort((a, b) => a.at - b.at);

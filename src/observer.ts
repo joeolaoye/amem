@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, dirname, delimiter } from 'node:path';
 import { amemHome } from './db.ts';
 
 export type ObserverRequest = { system: string; prompt: string; schema: object };
@@ -26,12 +26,19 @@ function modelName(value: string): string {
   return value;
 }
 
+// Every argument passed to the CLI is an option value, so none may look like an option itself.
+function argValue(value: string): string {
+  if (!value || value.startsWith('-') || value.includes('\0')) throw new ObserverError('failed', 'unsafe CLI argument');
+  return value;
+}
+
 // Only an absolute path to an existing file is accepted from the environment; anything else falls
-// back to the usual locations and finally to the bare command name (resolved by PATH at spawn).
-function findClaude(): string {
+// back to the usual locations. The command itself is always the literal "claude": a discovered
+// path contributes only its directory to PATH, so no environment value reaches spawn's command.
+function claudeDir(): string | null {
   const candidates = [process.env.AMEM_CLAUDE, join(homedir(), '.local', 'bin', 'claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'];
-  for (const c of candidates) if (c && isAbsolute(c) && existsSync(c)) return c;
-  return 'claude'; // spawn reports ENOENT clearly if it is missing
+  for (const c of candidates) if (c && isAbsolute(c) && existsSync(c)) return dirname(c);
+  return null;
 }
 
 // Runs the model through the Claude Code CLI, which refreshes its own claude.ai login.
@@ -45,20 +52,28 @@ export function claudeCliObserver(opts: { model?: string; timeoutMs?: number } =
     new Promise((resolve, reject) => {
       const cwd = join(amemHome(), 'observer-cwd');
       mkdirSync(cwd, { recursive: true, mode: 0o700 });
-      const args = [
-        '-p',
-        '--model', model,
-        '--effort', 'low',
-        '--tools', '',
-        '--setting-sources', '',
-        '--strict-mcp-config',
-        '--settings', '{"disableAllHooks":true}',
-        '--no-session-persistence',
-        '--output-format', 'json',
-        '--json-schema', JSON.stringify(schema),
-        '--system-prompt', system,
-      ];
-      const child = spawn(findClaude(), args, { cwd, env: { ...process.env, AMEM_DISABLE: '1' }, stdio: ['pipe', 'pipe', 'pipe'] });
+      const dir = claudeDir();
+      const env: NodeJS.ProcessEnv = { ...process.env, AMEM_DISABLE: '1' };
+      if (dir) env.PATH = `${dir}${delimiter}${env.PATH ?? ''}`;
+      // Dynamic values are folded into their flags (`--flag=value`) and validated first, so no
+      // element can be read as another option. The argument list stays inline so it is auditable.
+      const child = spawn(
+        'claude',
+        [
+          '-p',
+          `--model=${argValue(model)}`,
+          '--effort', 'low',
+          '--tools', '',
+          '--setting-sources', '',
+          '--strict-mcp-config',
+          '--settings', '{"disableAllHooks":true}',
+          '--no-session-persistence',
+          '--output-format', 'json',
+          `--json-schema=${argValue(JSON.stringify(schema))}`,
+          `--system-prompt=${argValue(system)}`,
+        ],
+        { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
       let out = '';
       let err = '';
       const timer = setTimeout(() => {

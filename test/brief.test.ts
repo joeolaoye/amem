@@ -248,6 +248,36 @@ test('a saved note is marked so the brief model keeps it', async () => {
   assert.match(o.calls[0]!.system, /never drop them/);
 });
 
+test('a saved note carries its body, bounded and redacted, not just its title', async () => {
+  const body = `Deploys need the VPN. ${'detail '.repeat(400)}token ghp_abcdefghijklmnopqrstuvwxyz0123456789`;
+  db.prepare(
+    `INSERT INTO observations(id, session_id, project, type, title, narrative, facts, created_at_epoch, source)
+     VALUES (1, 's1', 'api', 'discovery', 'Deploys need the VPN', ?, '[]', ?, 'manual')`,
+  ).run(body, T0);
+  const o = observer();
+  await refreshBriefs(db, { observer: o, now: T0 + HOUR, force: true });
+  const prompt = o.calls[0]!.prompt;
+  assert.match(prompt, /note: Deploys need the VPN\. detail detail/);
+  assert.doesNotMatch(prompt, /ghp_/);
+  const line = prompt.split('\n').find((l) => l.includes('[saved by the user]'))!;
+  assert.ok(line.length < 1_400); // one note cannot crowd out the rest of the material
+});
+
+test('the first brief keeps saved notes even when the history is sampled', async () => {
+  for (let i = 1; i <= 400; i++) obs(i, 'big', 'discovery', `finding ${i} ${'z'.repeat(60)}`, T0 + i * HOUR);
+  // A note the developer saved in the middle of the history, which sampling would otherwise drop.
+  db.prepare(
+    `INSERT INTO observations(id, session_id, project, type, title, narrative, facts, created_at_epoch, source)
+     VALUES (1000, 's1', 'big', 'gotcha', 'Never run migrations on Friday', 'Never run migrations on Friday: the backup window is Saturday.', '[]', ?, 'manual')`,
+  ).run(T0 + 200 * HOUR);
+  const o = observer();
+  await refreshBriefs(db, { observer: o, now: T0 + 500 * HOUR, force: true, chars: 20_000 });
+  const prompt = o.calls[0]!.prompt;
+  assert.match(prompt, /Never run migrations on Friday/);
+  assert.match(prompt, /the backup window is Saturday/);
+  assert.equal(currentBrief(db, 'big')!.through_obs_id, 1000);
+});
+
 test('a stuck brief failure is summarised in the session-start health line', async () => {
   obs(1, 'api', 'bugfix', 'Fixed A', T0);
   await refreshBriefs(db, { observer: async () => { throw new ObserverError('unavailable', 'timed out'); }, now: T0 + HOUR, force: true });
