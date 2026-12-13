@@ -1,7 +1,7 @@
 {
   "name": "amem",
-  "version": "0.1.0",
-  "description": "Persistent long-term memory for Claude Code sessions and agents",
+  "version": "0.2.0",
+  "description": "Persistent long-term memory for coding sessions and agents",
   "private": true,
   "type": "module",
   "bin": {
@@ -12,7 +12,8 @@
   },
   "scripts": {
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
-    "typecheck": "tsc --noEmit -p ."
+    "typecheck": "tsc --noEmit -p .",
+    "plugin:build": "node scripts/build-zcode-plugin.mjs"
   },
   "license": "MIT"
 }

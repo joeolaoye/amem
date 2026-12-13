@@ -14,6 +14,7 @@ export type HookInput = {
   prompt?: string;
   source?: string;
   agent_id?: string;
+  responseText?: string; // ZCode: the assistant's final message (aliased to last_assistant_message too)
   [key: string]: unknown;
 };
 
@@ -35,6 +36,30 @@ const KEEP_HEAD = 6_000;
 // Shell commands whose output is credentials by design.
 const SECRET_COMMAND =
   /\b(?:printenv|doppler\s+secrets|security\s+find-(?:generic|internet)-password|aws\s+configure\s+(?:get|export-credentials)|gh\s+auth\s+token|aws\s+sts\s+get-session-token|op\s+(?:read|item\s+get))\b|(?:^|[;&|]\s*)env\s*(?:$|[;&|])/;
+
+// ZCode builds hook input by spreading its own camelCase event object and adding the Claude Code
+// snake_case fields beside it, so `toolInput`/`toolResponse` arrive as full duplicates of
+// `tool_input`/`tool_response`. Dropping content from one spelling would leave the other in the
+// payload, so the duplicates are folded into the snake_case fields before anything is inspected.
+// Fields amem reads are kept under their documented names; ZCode's extra context is retained.
+const ALIASES: Record<string, string> = {
+  toolInput: 'tool_input',
+  toolResponse: 'tool_response',
+  toolName: 'tool_name',
+  responseText: 'last_assistant_message',
+  responsePreview: 'last_assistant_message',
+};
+
+function normalizeHookInput(input: HookInput): HookInput {
+  const out: HookInput = { ...input };
+  for (const [from, to] of Object.entries(ALIASES)) {
+    if (!(from in out)) continue;
+    const value = out[from];
+    delete out[from];
+    if (out[to] === undefined) out[to] = value;
+  }
+  return out;
+}
 
 function truncate(value: unknown): unknown {
   if (typeof value === 'string') {
@@ -67,18 +92,19 @@ function dropSecretSources(input: HookInput): HookInput {
 }
 
 export function toEvent(input: HookInput, eventName: string, now = Date.now()): CapturedEvent {
-  const cwd = typeof input.cwd === 'string' ? input.cwd : null;
+  const normalized = normalizeHookInput(input);
+  const cwd = typeof normalized.cwd === 'string' ? normalized.cwd : null;
   const { project, branch } = cwd ? repoInfo(cwd) : { project: 'unknown', branch: null };
-  const { transcript_path: _t, ...rest } = dropSecretSources(input);
+  const { transcript_path: _t, transcriptPath: _tp, ...rest } = dropSecretSources(normalized);
   const payload = truncate(redactValue(rest)) as Record<string, unknown>;
   return {
-    session_id: input.session_id ?? 'unknown',
-    event: input.hook_event_name ?? eventName,
+    session_id: normalized.session_id ?? 'unknown',
+    event: normalized.hook_event_name ?? eventName,
     project,
     branch,
     cwd,
-    tool_name: input.tool_name ?? null,
-    agent_id: typeof input.agent_id === 'string' ? input.agent_id : null,
+    tool_name: normalized.tool_name ?? null,
+    agent_id: typeof normalized.agent_id === 'string' ? normalized.agent_id : null,
     payload,
     created_at_epoch: now,
   };

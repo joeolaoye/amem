@@ -12,6 +12,7 @@
     <div class="brand"><span class="logo" aria-hidden="true">◉</span> amem</div>
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="timeline" aria-selected="true">Timeline</button>
+      <button role="tab" data-tab="projects" aria-selected="false">Projects</button>
       <button role="tab" data-tab="sessions" aria-selected="false">Sessions</button>
       <button role="tab" data-tab="work" aria-selected="false">Work</button>
     </nav>
@@ -40,6 +41,20 @@
       <div id="new-banner" class="new-banner" hidden></div>
       <div id="feed" class="feed"></div>
       <div id="feed-end" class="feed-end"></div>
+    </section>
+
+    <section id="tab-projects" class="tab-panel" hidden>
+      <div class="projects">
+        <aside class="project-list">
+          <label class="search"><span class="sr">Filter projects</span>
+            <input type="search" id="p-search" placeholder="Filter projects" maxlength="100" autocomplete="off">
+          </label>
+          <div id="projects" class="plist" role="list"></div>
+        </aside>
+        <div id="project-detail" class="project-detail">
+          <div class="empty">Pick a project to see its memory.</div>
+        </div>
+      </div>
     </section>
 
     <section id="tab-sessions" class="tab-panel" hidden>

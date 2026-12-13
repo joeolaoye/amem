@@ -3,3 +3,6 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+
+# Local security-scanner state written by the Mimosa ZCode plugin.
+.mimosa/

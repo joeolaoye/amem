@@ -1,0 +1,40 @@
+#!/bin/sh
+# Runs amem on a Node new enough for built-in SQLite and TypeScript (>= 24),
+# without spawning node just to check versions (hooks run on every tool call).
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+# Set by amem's own observer calls (and available as an off switch): capture nothing.
+[ -n "${AMEM_DISABLE:-}" ] && [ "${1:-}" = "hook" ] && exit 0
+
+node_bin="${AMEM_NODE:-}"
+if [ -n "$node_bin" ] && [ ! -x "$node_bin" ]; then
+  echo "amem: AMEM_NODE=$node_bin is not executable; looking for another Node" >&2
+  node_bin=""
+fi
+if [ -z "$node_bin" ]; then
+  for candidate in "$HOME"/.nvm/versions/node/v2[4-9]*/bin/node "$HOME"/.nvm/versions/node/v[3-9][0-9]*/bin/node \
+                   /opt/homebrew/bin/node /usr/local/bin/node; do
+    case "$candidate" in
+      */v2[4-9]*|*/v[3-9][0-9]*) [ -x "$candidate" ] && node_bin="$candidate" ;;  # nvm: version in path; last (newest) wins
+    esac
+  done
+fi
+if [ -z "$node_bin" ]; then
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node "$(command -v node 2>/dev/null)"; do
+    [ -x "$candidate" ] || continue
+    major=$("$candidate" -p 'process.versions.node.split(".")[0]' 2>/dev/null)
+    if [ "${major:-0}" -ge 24 ]; then node_bin="$candidate"; break; fi
+  done
+fi
+if [ -z "$node_bin" ]; then
+  echo "amem: needs Node >= 24 (set AMEM_NODE to its path)" >&2
+  # Hooks must not fail the session.
+  [ "$1" = "hook" ] && exit 0
+  exit 1
+fi
+
+# Caches the type-stripped, compiled modules: roughly halves hook start-up time.
+# Entries are keyed on file contents, so edits to src/ are picked up automatically.
+umask 077  # before node starts: it creates the cache folder before amem's own code runs
+export NODE_COMPILE_CACHE="${AMEM_HOME:-$HOME/.amem}/.compile-cache"
+exec "$node_bin" --disable-warning=ExperimentalWarning "$here/src/cli.ts" "$@"

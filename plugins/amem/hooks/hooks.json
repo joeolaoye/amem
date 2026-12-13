@@ -1,0 +1,45 @@
+{
+  "description": "amem memory for ZCode: capture every turn, then compress it into one brief per project. ZCode supports exactly these hook events.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${ZCODE_PLUGIN_ROOT}/hooks/amem.sh\" hook SessionStart",
+            "timeout": 10,
+            "statusMessage": "amem 正在读取项目记忆…"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh \"${ZCODE_PLUGIN_ROOT}/hooks/amem.sh\" hook UserPromptSubmit", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh \"${ZCODE_PLUGIN_ROOT}/hooks/amem.sh\" hook PostToolUse", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh \"${ZCODE_PLUGIN_ROOT}/hooks/amem.sh\" hook PostToolUseFailure", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "sh \"${ZCODE_PLUGIN_ROOT}/hooks/amem.sh\" hook Stop", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

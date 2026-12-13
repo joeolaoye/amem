@@ -96,6 +96,12 @@ test('API serves status, item, sessions and work', async () => {
   assert.deepEqual(JSON.parse((await get('/api/work')).body), []);
 });
 
+test('the project count includes projects known only through request summaries', async () => {
+  db.prepare("INSERT INTO summaries(id, session_id, project, request, created_at_epoch) VALUES (8, 's1', 'sumonly', 'Only a request, no observations', ?)").run(T0);
+  const st = await json('/api/status');
+  assert.equal((st.counts as Record<string, number>).projects, 3); // api, web and sumonly
+});
+
 test('page and assets are served with a strict content security policy', async () => {
   const page = await get('/');
   assert.equal(page.status, 200);
@@ -116,4 +122,48 @@ test('refuses other hosts, writes and bad input', async () => {
   assert.equal((await get('/api/item?kind=users&id=1')).status, 400);
   assert.equal((await get('/etc/passwd')).status, 404);
   assert.equal((await get('/../src/db.ts')).status, 404);
+});
+
+test('project endpoints serve the index, one project, and one sitting', async () => {
+  const list = JSON.parse((await get('/api/projects')).body) as { project: string; observations: number }[];
+  assert.deepEqual(list.map((p) => p.project).slice(0, 2).sort(), ['api', 'web']);
+  assert.equal(list.find((p) => p.project === 'api')!.observations, 3); // skip row and the web project excluded
+
+  const api = await json('/api/project?project=api');
+  assert.equal(api.project, 'api');
+  assert.equal(api.brief, null); // nothing compressed yet in this fixture
+  type Day = { day: string; sessions: { session_id: string; anchor: number | null; requests: number }[] };
+  const days = api.days as Day[];
+  const sitting = days.flatMap((d) => d.sessions.map((s) => ({ ...s, day: d.day }))).find((s) => s.session_id === 's1')!;
+  assert.equal(sitting.anchor, 7); // the summary that opens the sitting
+  assert.equal(sitting.requests, 1);
+
+  assert.equal((await get('/api/project?project=nope')).status, 404);
+  assert.equal((await get('/api/project')).status, 400);
+
+  const one = await json(`/api/project-session?project=api&session=s1&day=${sitting.day}`);
+  const requests = one.requests as { summary: { id: number } | null; observations: { id: number }[] }[];
+  // The fixture has no prompt numbers, so a request is a timestamp: the summary and two findings
+  // share T0, and the finding a minute earlier is a request of its own, listed first.
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1]!.summary!.id, 7);
+  const ids = requests.flatMap((r) => r.observations.map((o) => o.id));
+  assert.ok(ids.includes(1) && ids.includes(2) && ids.includes(5));
+  assert.ok(!ids.includes(4), 'skip rows are never served');
+  assert.ok(!ids.includes(3), 'another project never leaks in');
+});
+
+test('project endpoints reject a bad day and an unknown sitting', async () => {
+  assert.equal((await get('/api/project-session?project=api&session=s1&day=nope')).status, 400);
+  assert.equal((await get('/api/project-session?session=s1&day=2026-12-08')).status, 400);
+  const missing = JSON.parse((await get('/api/project-session?project=api&session=nope&day=2026-12-08')).body);
+  assert.equal(missing.error, 'no such sitting');
+});
+
+test('the projects page ships in the app and renders stored text safely', async () => {
+  const js = String((await get('/app.js')).body);
+  assert.match(js, /\/api\/projects/);
+  assert.match(js, /\/api\/project-session/);
+  assert.match(js, /Project brief/);
+  assert.doesNotMatch(js, /\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write/);
 });

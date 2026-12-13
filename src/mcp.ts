@@ -1,22 +1,53 @@
 import { createInterface } from 'node:readline';
 import { openDb, type Db } from './db.ts';
 import { repoInfo } from './project.ts';
-import { getObservations, RecallError, saveMemory, search, timeline, workStateRead, workStateWrite } from './recall.ts';
+import {
+  getObservations,
+  listProjectsIndex,
+  projectBriefText,
+  projectHistoryText,
+  RecallError,
+  saveMemory,
+  search,
+  timeline,
+  workStateRead,
+  workStateWrite,
+} from './recall.ts';
 
 // A minimal MCP server over stdio (newline-delimited JSON-RPC 2.0). Only tools are offered.
 
 const SERVER_VERSION = '0.2.0';
 const FALLBACK_PROTOCOL = '2025-06-18';
 
-export const INSTRUCTIONS = `amem is this machine's long-term memory of past Claude Code sessions across every project: observations (what was found, decided, changed) and request summaries, compressed from earlier sessions.
+export const INSTRUCTIONS = `amem is this machine's long-term memory of past coding sessions across every project: a compressed brief per project, plus the observations (what was found, decided, changed) and request summaries it was built from.
+- Start with the project: project_brief({project}) is the one-page memory of a project; list_projects() shows what exists; project_history({project}) lists its sittings, newest first. A summary of this project is also shown at the start of every session.
 - Recall in three steps: search({query}) for an index, timeline({anchor}) for what happened around a hit, then get_observations({ids}) for only the records you need. Ids are numbers for observations and S<number> for request summaries.
-- save_memory({text, title}) records a preference, correction, decision or lesson worth keeping.
+- save_memory({text, title}) records a preference, correction, decision or lesson worth keeping; it is carried into the project brief and never dropped.
 - work_state_write({list, fields}) tracks to-do lists and ongoing state for this project; open lists are shown at the start of every session. Item: {"task": "<name>", "status": "todo|doing|done|dropped", ...}. State: {"<key>": value} (null clears a key; "status": "done" closes the list).
 - Memory reflects what was true when recorded; verify file paths, flags and code before relying on them. Never save secrets.`;
 
 const project = { type: 'string', description: 'Project (main repo folder name). Defaults to the current project.' };
 
 export const TOOLS = [
+  {
+    name: 'list_projects',
+    description: 'List every project amem remembers, most recently active first, with record counts, when each was last active, and whether its brief is current.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'project_brief',
+    description: "A project's compressed memory in one page: what it is, how it works, decisions, gotchas, conventions, open work and recent activity, built from every session. This is the best first lookup for a project.",
+    inputSchema: { type: 'object', properties: { project }, additionalProperties: false },
+  },
+  {
+    name: 'project_history',
+    description: 'The sittings (one session on one day) of a project, newest first, with their request counts and starting summary id. Use the id with timeline({anchor}) to go into one.',
+    inputSchema: {
+      type: 'object',
+      properties: { project, limit: { type: 'integer', minimum: 1, maximum: 100, default: 12 } },
+      additionalProperties: false,
+    },
+  },
   {
     name: 'search',
     description: 'Search memory (full text over observations and request summaries). Returns an index of short lines with ids; fetch details with get_observations. Searches all projects unless project is given. Empty query lists the most recent.',
@@ -108,6 +139,12 @@ export function defaultProject(): string {
 export function callTool(db: Db, name: string, args: Json, currentProject: string): string {
   const proj = typeof args.project === 'string' && args.project.trim() ? args.project.trim() : currentProject;
   switch (name) {
+    case 'list_projects':
+      return listProjectsIndex(db);
+    case 'project_brief':
+      return projectBriefText(db, proj);
+    case 'project_history':
+      return projectHistoryText(db, proj, Number(args.limit ?? 12));
     case 'search':
       return search(db, args as Parameters<typeof search>[1]);
     case 'timeline':

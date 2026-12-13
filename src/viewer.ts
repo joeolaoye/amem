@@ -2,6 +2,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMeta, type Db } from './db.ts';
+import { briefHealth } from './brief.ts';
+import { countProjects, isDay, listProjects, projectOverview, sessionRequests } from './projects.ts';
 import { ftsQuery } from './recall.ts';
 import { foldEntries, isOpenItem, isOpenList } from './workstate.ts';
 import { stuckBacklog } from './context.ts';
@@ -33,7 +35,91 @@ function int(v: string | null, name: string, fallback?: number): number | undefi
   return Math.trunc(n);
 }
 
-export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
+// The feed reads three sources. Every statement below is a fixed string: no SQL text is assembled
+// from request data, and every value is bound (%project, %from, ... are SQLite parameters). The three
+// newest pages are merged in JS; taking the newest page of each source is enough, because a source's
+// page is already a prefix of that source in feed order.
+const SQL_FEED_OBSERVATION = `SELECT 'observation' AS kind, t.id, t.created_at_epoch AS at, t.project, t.type,
+    coalesce(t.title, '(untitled)') AS title, t.subtitle, t.session_id
+  FROM observations t
+  WHERE t.type NOT IN ('skip','skip_summary') AND ($obsType IS NULL OR t.type = $obsType)
+    AND ($project IS NULL OR t.project = $project)
+    AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
+    AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND ($kindOrder > $cKind OR ($kindOrder = $cKind AND t.id < $cId))))
+    AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND ($kindOrder < $aKind OR ($kindOrder = $aKind AND t.id > $aId))))
+  ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit`;
+
+const SQL_FEED_OBSERVATION_SEARCH = `SELECT 'observation' AS kind, t.id, t.created_at_epoch AS at, t.project, t.type,
+    coalesce(t.title, '(untitled)') AS title, t.subtitle, t.session_id
+  FROM observations_fts f JOIN observations t ON t.id = f.rowid
+  WHERE observations_fts MATCH $match AND t.type NOT IN ('skip','skip_summary') AND ($obsType IS NULL OR t.type = $obsType)
+    AND ($project IS NULL OR t.project = $project)
+    AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
+    AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND ($kindOrder > $cKind OR ($kindOrder = $cKind AND t.id < $cId))))
+    AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND ($kindOrder < $aKind OR ($kindOrder = $aKind AND t.id > $aId))))
+  ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit`;
+
+const SQL_FEED_SUMMARY = `SELECT 'summary' AS kind, t.id, t.created_at_epoch AS at, t.project, 'summary' AS type,
+    t.request AS title, t.completed AS subtitle, t.session_id
+  FROM summaries t
+  WHERE t.request IS NOT NULL
+    AND ($project IS NULL OR t.project = $project)
+    AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
+    AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND ($kindOrder > $cKind OR ($kindOrder = $cKind AND t.id < $cId))))
+    AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND ($kindOrder < $aKind OR ($kindOrder = $aKind AND t.id > $aId))))
+  ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit`;
+
+const SQL_FEED_SUMMARY_SEARCH = `SELECT 'summary' AS kind, t.id, t.created_at_epoch AS at, t.project, 'summary' AS type,
+    t.request AS title, t.completed AS subtitle, t.session_id
+  FROM summaries_fts f JOIN summaries t ON t.id = f.rowid
+  WHERE summaries_fts MATCH $match AND t.request IS NOT NULL
+    AND ($project IS NULL OR t.project = $project)
+    AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
+    AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND ($kindOrder > $cKind OR ($kindOrder = $cKind AND t.id < $cId))))
+    AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND ($kindOrder < $aKind OR ($kindOrder = $aKind AND t.id > $aId))))
+  ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit`;
+
+// Prompts have no full-text index; the LIKE filter covers them.
+const SQL_FEED_PROMPT = `SELECT 'prompt' AS kind, t.id, t.created_at_epoch AS at, t.project, 'prompt' AS type,
+    t.text AS title, NULL AS subtitle, t.session_id
+  FROM prompts t
+  WHERE ($like IS NULL OR t.text LIKE $like ESCAPE '\\')
+    AND ($project IS NULL OR t.project = $project)
+    AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
+    AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND ($kindOrder > $cKind OR ($kindOrder = $cKind AND t.id < $cId))))
+    AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND ($kindOrder < $aKind OR ($kindOrder = $aKind AND t.id > $aId))))
+  ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit`;
+
+// Feed order: newest first, then a stable order for rows sharing a timestamp.
+const feedOrder = (a: FeedRow, b: FeedRow) => b.at - a.at || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.id - a.id;
+
+type FeedQueries = {
+  observation: ReturnType<Db['prepare']>;
+  observationSearch: ReturnType<Db['prepare']>;
+  summary: ReturnType<Db['prepare']>;
+  summarySearch: ReturnType<Db['prepare']>;
+  prompt: ReturnType<Db['prepare']>;
+};
+
+// The statement text is fixed, so each database prepares it once and the feed reuses it. Preparing
+// here, away from request data, keeps the request path free of SQL construction.
+const QUERIES = new WeakMap<Db, FeedQueries>();
+function feedQueries(db: Db): FeedQueries {
+  const cached = QUERIES.get(db);
+  if (cached) return cached;
+  const made: FeedQueries = {
+    observation: db.prepare(SQL_FEED_OBSERVATION),
+    observationSearch: db.prepare(SQL_FEED_OBSERVATION_SEARCH),
+    summary: db.prepare(SQL_FEED_SUMMARY),
+    summarySearch: db.prepare(SQL_FEED_SUMMARY_SEARCH),
+    prompt: db.prepare(SQL_FEED_PROMPT),
+  };
+  for (const stmt of Object.values(made)) stmt.setAllowUnknownNamedParameters(true); // each statement uses a different subset of the parameters
+  QUERIES.set(db, made);
+  return made;
+}
+
+function feedWith(queries: FeedQueries, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
   const project = q.get('project') || null;
   const type = q.get('type') || null; // an observation type, or 'summary' / 'prompt'
   const from = int(q.get('from'), 'from') ?? null;
@@ -47,7 +133,7 @@ export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: stri
   let cAt: number | null = null, cKind = 0, cId = 0;
   const cursor = q.get('before');
   if (cursor) {
-    const m = /^(\d+):(\d):(\d+)$/.exec(cursor);
+    const m = cursor.match(/^(\d+):(\d):(\d+)$/);
     if (!m) throw new BadRequest('bad cursor');
     [cAt, cKind, cId] = [Number(m[1]), Number(m[2]), Number(m[3])];
   }
@@ -55,45 +141,34 @@ export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: stri
   let aAt: number | null = null, aKind = 0, aId = 0;
   const after = q.get('after');
   if (after) {
-    const m = /^(\d+):(\d):(\d+)$/.exec(after);
+    const m = after.match(/^(\d+):(\d):(\d+)$/);
     if (!m) throw new BadRequest('bad after');
     [aAt, aKind, aId] = [Number(m[1]), Number(m[2]), Number(m[3])];
   }
 
-  // Each table returns its own newest page (filters and cursor applied, using the time index);
-  // the pages are then merged. Sorting the whole union first would read every row.
-  const branch = (kind: Kind, cols: string, from_: string, where: string) => {
-    const k = KIND_ORDER[kind];
-    return `SELECT * FROM (SELECT '${kind}' AS kind, t.id, t.created_at_epoch AS at, t.project, ${cols}, t.session_id FROM ${from_}
-      WHERE ${where} AND ($project IS NULL OR t.project = $project)
-      AND ($from IS NULL OR t.created_at_epoch >= $from) AND ($to IS NULL OR t.created_at_epoch < $to)
-      AND ($cAt IS NULL OR t.created_at_epoch < $cAt OR (t.created_at_epoch = $cAt AND (${k} > $cKind OR (${k} = $cKind AND t.id < $cId))))
-      AND ($aAt IS NULL OR t.created_at_epoch > $aAt OR (t.created_at_epoch = $aAt AND (${k} < $aKind OR (${k} = $aKind AND t.id > $aId))))
-      ORDER BY t.created_at_epoch DESC, t.id DESC LIMIT $limit)`;
-  };
-  const parts: string[] = [];
-  const wantObs = !type || (type !== 'summary' && type !== 'prompt');
-  if (wantObs) {
-    parts.push(branch('observation', "t.type, coalesce(t.title, '(untitled)') AS title, t.subtitle",
-      match ? 'observations_fts f JOIN observations t ON t.id = f.rowid' : 'observations t',
-      `${match ? 'observations_fts MATCH $match AND ' : ''}t.type NOT IN ('skip','skip_summary') AND ($obsType IS NULL OR t.type = $obsType)`));
+  // Each source returns its own newest page with the same filters and cursor applied; the pages are
+  // merged here. Sorting one union of all three would read every row of every table.
+  const like = text ? '%' + text.replace(/[\\%_]/g, (c) => '\\' + c) + '%' : null;
+  const params = { project, from, to, cAt, cKind, cId, aAt, aKind, aId, limit, obsType: type, match, like };
+  const run = (stmt: ReturnType<Db['prepare']>, kind: Kind): FeedRow[] =>
+    stmt.all({ ...params, kindOrder: KIND_ORDER[kind] }) as FeedRow[];
+  const items: FeedRow[] = [];
+  if (!type || (type !== 'summary' && type !== 'prompt')) {
+    items.push(...(match ? run(queries.observationSearch, 'observation') : run(queries.observation, 'observation')));
   }
   if (!type || type === 'summary') {
-    parts.push(branch('summary', "'summary' AS type, t.request AS title, t.completed AS subtitle",
-      match ? 'summaries_fts f JOIN summaries t ON t.id = f.rowid' : 'summaries t',
-      `${match ? 'summaries_fts MATCH $match AND ' : ''}t.request IS NOT NULL`));
+    items.push(...(match ? run(queries.summarySearch, 'summary') : run(queries.summary, 'summary')));
   }
-  if (!type || type === 'prompt') {
-    parts.push(branch('prompt', "'prompt' AS type, t.text AS title, NULL AS subtitle", 'prompts t', "($like IS NULL OR t.text LIKE $like ESCAPE '\\')"));
-  }
-  const ko = `CASE kind WHEN 'summary' THEN 0 WHEN 'observation' THEN 1 ELSE 2 END`;
-  const sql = `SELECT * FROM (${parts.join(' UNION ALL ')}) ORDER BY at DESC, ${ko} ASC, id DESC LIMIT $limit`;
-  const like = text ? `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%` : null;
-  const stmt = db.prepare(sql);
-  stmt.setAllowUnknownNamedParameters(true); // each branch of the union uses a different subset
-  const items = stmt.all({ project, from, to, cAt, cKind, cId, aAt, aKind, aId, limit, obsType: type, match, like }) as FeedRow[];
-  const last = items[items.length - 1];
-  return { items, next: items.length === limit && last ? `${last.at}:${KIND_ORDER[last.kind]}:${last.id}` : null };
+  if (!type || type === 'prompt') items.push(...run(queries.prompt, 'prompt'));
+
+  items.sort(feedOrder);
+  const merged = items.slice(0, limit);
+  const last = merged[merged.length - 1];
+  return { items: merged, next: merged.length === limit && last ? `${last.at}:${KIND_ORDER[last.kind]}:${last.id}` : null };
+}
+
+export function feed(db: Db, q: URLSearchParams): { items: FeedRow[]; next: string | null } {
+  return feedWith(feedQueries(db), q);
 }
 
 function parseList(v: unknown): unknown {
@@ -122,6 +197,7 @@ export function status(db: Db, now = Date.now()): Record<string, unknown> {
   const ok = getMeta<{ at: number }>(db, 'processor_last_success');
   const bad = getMeta<{ at: number; message: string; consecutive: number }>(db, 'processor_last_error');
   const hookErr = getMeta<{ at: number; message: string }>(db, 'last_hook_error');
+  const brief = briefHealth(db);
   return {
     counts: {
       observations: n("SELECT count(*) AS n FROM observations WHERE type NOT IN ('skip','skip_summary')"),
@@ -129,9 +205,12 @@ export function status(db: Db, now = Date.now()): Record<string, unknown> {
       prompts: n('SELECT count(*) AS n FROM prompts'),
       sessions: n('SELECT count(*) AS n FROM sessions'),
       today: n("SELECT count(*) AS n FROM observations WHERE created_at_epoch >= ?", new Date(now).setHours(0, 0, 0, 0)),
+      projects: countProjects(db),
+      briefs: n('SELECT count(DISTINCT project) AS n FROM briefs'),
     },
     backlog: { events: backlog.n, oldestAt: backlog.t, stuck: stuck.n, stuckOldestAt: stuck.t },
     processor: { lastSuccessAt: ok?.at ?? null, failing: !!bad && (!ok || bad.at > ok.at), error: bad ?? null },
+    briefs: { lastSuccessAt: brief.lastSuccessAt, failing: brief.failing, error: brief.error },
     lastHookError: hookErr && now - hookErr.at < 24 * 3600_000 ? hookErr : null,
     projects: db.prepare('SELECT project, count(*) AS n FROM observations GROUP BY project ORDER BY max(created_at_epoch) DESC').all(),
     types: db.prepare("SELECT type, count(*) AS n FROM observations WHERE type NOT IN ('skip','skip_summary') GROUP BY type ORDER BY n DESC").all(),
@@ -172,6 +251,32 @@ export function work(db: Db, q: URLSearchParams): unknown[] {
   return out.sort((a, b) => (b as { updatedAt: number }).updatedAt - (a as { updatedAt: number }).updatedAt);
 }
 
+// ---- projects ---------------------------------------------------------------------------------
+// One project at a time: its brief, its sittings, and the requests inside one sitting. The memory
+// tables are the source, so imported projects (no `sessions` rows) open just like live ones.
+
+export function projectsIndex(db: Db, now = Date.now()): unknown[] {
+  return listProjects(db).map((p) => ({ ...p, live: p.lastAt !== null && now - p.lastAt < 3600_000 }));
+}
+
+export function project(db: Db, name: string, now = Date.now()): unknown | null {
+  return projectOverview(db, name, now);
+}
+
+// `session` is the session id, or omitted for records captured without one; `day` is YYYY-MM-DD local.
+export function projectSession(db: Db, q: URLSearchParams): unknown {
+  const name = q.get('project');
+  if (!name) throw new BadRequest('project is required');
+  const sessionId = q.get('session') || null;
+  const day = q.get('day') ?? '';
+  if (!isDay(day)) throw new BadRequest('day must be a date like 2026-12-11');
+  const overview = projectOverview(db, name);
+  if (!overview) return { error: 'no such project' };
+  const sitting = overview.days.flatMap((d) => d.sessions).find((s) => s.session_id === sessionId && s.day === day);
+  if (!sitting) return { error: 'no such sitting' };
+  return { sitting, requests: sessionRequests(db, name, sessionId, day) };
+}
+
 function send(res: ServerResponse, code: number, body: unknown, type = 'application/json; charset=utf-8'): void {
   res.writeHead(code, {
     'Content-Type': type,
@@ -186,6 +291,7 @@ function send(res: ServerResponse, code: number, body: unknown, type = 'applicat
 
 export function createViewer(db: Db, port: number): Server {
   const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  const queries = feedQueries(db);
   return createServer((req: IncomingMessage, res: ServerResponse) => {
     try {
       if (!allowedHosts.has(String(req.headers.host))) return send(res, 421, { error: 'wrong host' });
@@ -196,7 +302,7 @@ export function createViewer(db: Db, port: number): Server {
       const q = url.searchParams;
       switch (url.pathname) {
         case '/api/feed':
-          return send(res, 200, feed(db, q));
+          return send(res, 200, feedWith(queries, q));
         case '/api/item': {
           const found = item(db, q.get('kind') ?? '', int(q.get('id'), 'id', 0)!);
           return found ? send(res, 200, found) : send(res, 404, { error: 'not found' });
@@ -207,6 +313,16 @@ export function createViewer(db: Db, port: number): Server {
           return send(res, 200, sessions(db, q));
         case '/api/work':
           return send(res, 200, work(db, q));
+        case '/api/projects':
+          return send(res, 200, projectsIndex(db));
+        case '/api/project': {
+          const name = q.get('project');
+          if (!name) throw new BadRequest('project is required');
+          const found = project(db, name);
+          return found ? send(res, 200, found) : send(res, 404, { error: 'no such project' });
+        }
+        case '/api/project-session':
+          return send(res, 200, projectSession(db, q));
         default:
           return send(res, 404, { error: 'not found' });
       }
